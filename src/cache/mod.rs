@@ -445,6 +445,46 @@ impl Cache {
         Ok(())
     }
 
+    /// Retire un flag IMAP d’une enveloppe en cache (ex. `seen` après « marquer non lu »).
+    pub fn remove_envelope_flag(
+        &self,
+        account: &str,
+        mailbox: &str,
+        id: &str,
+        flag: &str,
+    ) -> Result<(), CacheError> {
+        let flag = flag.trim().to_ascii_lowercase();
+        if flag.is_empty() {
+            return Ok(());
+        }
+        let flags: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT flags FROM envelopes WHERE account = ?1 AND mailbox = ?2 AND id = ?3",
+                params![account, mailbox, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(flags) = flags else {
+            return Ok(());
+        };
+        let parts: Vec<String> = if flags.is_empty() {
+            Vec::new()
+        } else {
+            flags
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&flag))
+                .map(str::to_string)
+                .collect()
+        };
+        self.conn.execute(
+            "UPDATE envelopes SET flags = ?1 WHERE account = ?2 AND mailbox = ?3 AND id = ?4",
+            params![parts.join(","), account, mailbox, id],
+        )?;
+        Ok(())
+    }
+
     pub fn load_envelopes(
         &self,
         account: &str,

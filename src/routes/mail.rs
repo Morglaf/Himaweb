@@ -812,6 +812,8 @@ pub struct PageQuery {
     pub fresh: Option<u8>,
     /// Nombre de pages déjà chargées automatiquement au scroll.
     pub auto_pages: Option<u32>,
+    /// Filtrer le dossier sur les non-lus (`is:unread`).
+    pub unread_only: Option<u8>,
 }
 
 /// Au-delà de ce nombre de pages enchaînées au scroll, la sentinelle redevient
@@ -1253,17 +1255,14 @@ impl SortSpec {
         self == Self::default()
     }
 
-    pub fn order_tokens(self) -> Vec<String> {
-        let field = match self.field {
-            SortField::Date => "date",
-            SortField::From => "from",
-            SortField::To => "to",
-        };
-        let dir = match self.dir {
-            SortDir::Asc => "asc",
-            SortDir::Desc => "desc",
-        };
-        vec!["order".into(), "by".into(), field.into(), dir.into()]
+    /// Valeur `--sort` Himalaya v3, ou None si le tri est côté client (ex. `to_*`).
+    pub fn himalaya_sort(self) -> Option<&'static str> {
+        match (self.field, self.dir) {
+            (SortField::Date, SortDir::Desc) => Some("newest-first"),
+            (SortField::Date, SortDir::Asc) => Some("oldest-first"),
+            (SortField::From, _) => Some("sender"),
+            (SortField::To, _) => None,
+        }
     }
 }
 
@@ -1304,14 +1303,31 @@ pub(crate) fn sort_envelope_rows(rows: &mut [EnvelopeRow], sort: SortSpec) {
     });
 }
 
-/// Construit les tokens DSL Himalaya pour une recherche libre.
-/// Par défaut : `from` + `subject` (rapide). `include_body` ajoute `body` (souvent très lent en IMAP).
+/// Quote une valeur pimdir SEARCH (espaces / caractères réservés).
+fn pimdir_quote(value: &str) -> String {
+    if value.is_empty() {
+        return "\"\"".into();
+    }
+    let needs_quote = value.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(c, ':' | '(' | ')' | '"' | '\\' | '{' | '~' | '/')
+    }) || value.eq_ignore_ascii_case("or")
+        || value.eq_ignore_ascii_case("not")
+        || value.eq_ignore_ascii_case("and");
+    if !needs_quote {
+        return value.to_string();
+    }
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+/// Construit les tokens DSL pimdir (Himalaya v3) pour une recherche libre.
+/// Par défaut : `from:` + `subject:`. `include_body` ajoute `body:` (souvent lent en IMAP).
 pub(crate) fn search_query_tokens(raw: &str, include_body: bool) -> Vec<String> {
     let q = raw.trim();
     if q.is_empty() {
         return vec![];
     }
-    // Échapper guillemets ; Himalaya accepte des patterns simples
     let safe: String = q
         .chars()
         .map(|c| if c == '"' || c == '\\' { ' ' } else { c })
@@ -1322,17 +1338,15 @@ pub(crate) fn search_query_tokens(raw: &str, include_body: bool) -> Vec<String> 
     if safe.is_empty() {
         return vec![];
     }
+    let quoted = pimdir_quote(&safe);
     let mut tokens = vec![
-        "from".into(),
-        safe.clone(),
+        format!("from:{quoted}"),
         "or".into(),
-        "subject".into(),
-        safe.clone(),
+        format!("subject:{quoted}"),
     ];
     if include_body {
         tokens.push("or".into());
-        tokens.push("body".into());
-        tokens.push(safe);
+        tokens.push(format!("body:{quoted}"));
     }
     tokens
 }
@@ -1353,12 +1367,17 @@ async fn fetch_envelopes_for_account(
             .list_envelopes(mailbox, page, page_size, account)
             .await?
     } else {
-        let mut tokens = search_tokens.to_vec();
-        tokens.extend(sort.order_tokens());
-        let refs: Vec<&str> = tokens.iter().map(|s| s.as_str()).collect();
+        let refs: Vec<&str> = search_tokens.iter().map(|s| s.as_str()).collect();
         state
             .himalaya
-            .search_envelopes(mailbox, &refs, page, page_size, account)
+            .search_envelopes(
+                mailbox,
+                &refs,
+                page,
+                page_size,
+                account,
+                sort.himalaya_sort(),
+            )
             .await?
     };
     sort_envelopes(&mut list, sort);
@@ -1374,7 +1393,18 @@ async fn envelopes(
     let page_size = ENVELOPE_PAGE_SIZE;
     let query = q.q.unwrap_or_default();
     let sort = SortSpec::parse(q.sort.as_deref());
-    let search_tokens = search_query_tokens(&query, false);
+    let unread_only = q.unread_only.unwrap_or(0) == 1;
+    let mut search_tokens = search_query_tokens(&query, false);
+    if unread_only {
+        if search_tokens.is_empty() {
+            search_tokens = vec!["is:unread".into()];
+        } else {
+            let mut combined = vec!["is:unread".into(), "(".into()];
+            combined.extend(search_tokens);
+            combined.push(")".into());
+            search_tokens = combined;
+        }
+    }
     let prefs_snap = state.prefs.lock().await.clone();
     let rows_only = q.append.unwrap_or(0) == 1;
     let want_fresh = q.fresh.unwrap_or(0) == 1;
@@ -1389,6 +1419,7 @@ async fn envelopes(
             page_size,
             rows_only,
             auto_pages,
+            unread_only,
         )
         .await;
     }
@@ -1421,6 +1452,9 @@ async fn envelopes(
     if !account_filter_enc.is_empty() {
         base_qs.push_str(&format!("&account={account_filter_enc}"));
     }
+    if unread_only {
+        base_qs.push_str("&unread_only=1");
+    }
 
     // Comptes concernés, dans l'ordre d'affichage.
     let targets: Vec<Option<String>> = if state.himalaya_available && all_mode {
@@ -1441,7 +1475,8 @@ async fn envelopes(
 
     // Le cache ne couvre que la première page d'un dossier, sans recherche ni
     // tri personnalisé : en dehors de ce cas, il ne peut rien servir.
-    let cacheable = page == 1 && search_tokens.is_empty() && sort.is_default();
+    let cacheable =
+        page == 1 && search_tokens.is_empty() && sort.is_default() && !unread_only;
 
     let (mut rows, offline, error, has_next, stale) = if !state.himalaya_available {
         let (rows, _, has_next) =
@@ -1715,6 +1750,8 @@ struct MessageTemplate {
     pub offline: bool,
     pub error: Option<String>,
     pub marked_read: bool,
+    /// Échec Himalaya au marquage lu automatique (ouverture).
+    pub mark_read_error: Option<String>,
     pub thread_count: u32,
     pub thread: Vec<ThreadPart>,
     pub archive_readonly: bool,
@@ -2338,6 +2375,7 @@ async fn message(
     }
 
     let mut marked_read = false;
+    let mut mark_read_error: Option<String> = None;
     let mut thread_parts: Vec<ThreadPart> = Vec::new();
     let mut thread_subject = String::new();
 
@@ -2374,20 +2412,29 @@ async fn message(
             x == "seen" || x == "\\seen"
         });
         if was_unread && state.himalaya_available && !offline_any && tid == focus_id {
-            let himalaya = state.himalaya.clone();
-            let mb = name.clone();
-            let mid = tid.clone();
-            let acc = account.clone();
-            let bg_limit = Arc::clone(&state.cli_bg_limit);
-            tokio::spawn(async move {
-                // Marquage différé : compte dans le pool de fond, pas dans
-                // celui des actions utilisateur.
-                let _permit = bg_limit.acquire().await.ok();
-                let _ = himalaya
-                    .set_flag(&mb, &mid, "seen", true, acc.as_deref())
-                    .await;
-            });
-            marked_read = true;
+            let _permit = state.cli_bg_limit.acquire().await.ok();
+            match state
+                .himalaya
+                .set_flag(&name, &tid, "seen", true, account.as_deref())
+                .await
+            {
+                Ok(()) => {
+                    marked_read = true;
+                    let acc_key = account.as_deref().unwrap_or("");
+                    let cache = state.cache.lock().await;
+                    let _ = cache.add_envelope_flag(acc_key, &name, &tid, "seen");
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        mailbox = %name,
+                        id = %tid,
+                        account = ?account,
+                        error = %e,
+                        "marquage lu à l’ouverture échoué"
+                    );
+                    mark_read_error = Some(e.to_string());
+                }
+            }
         }
         let unread = was_unread && !(tid == focus_id && marked_read);
 
@@ -2555,6 +2602,7 @@ async fn message(
         offline: offline_any,
         error: first_err,
         marked_read,
+        mark_read_error,
         thread_count,
         thread: thread_parts,
         account_enc: urlencoding::encode(account.as_deref().unwrap_or("")).into_owned(),
@@ -2685,6 +2733,15 @@ if (window.HimaWeb) {{
         .await
     {
         Ok(()) => {
+            {
+                let acc_key = account.as_deref().unwrap_or("");
+                let cache = state.cache.lock().await;
+                if add {
+                    let _ = cache.add_envelope_flag(acc_key, &form.mailbox, &form.id, "seen");
+                } else {
+                    let _ = cache.remove_envelope_flag(acc_key, &form.mailbox, &form.id, "seen");
+                }
+            }
             if quiet {
                 let id_js = serde_json::to_string(&form.id).unwrap_or_else(|_| "\"\"".into());
                 let acc_js = serde_json::to_string(account.as_deref().unwrap_or(""))
@@ -3932,7 +3989,7 @@ async fn unread_counts(State(state): State<Arc<AppState>>) -> impl IntoResponse 
             let _permit = state.cli_bg_limit.acquire().await.ok();
             let envs = state
                 .himalaya
-                .search_envelopes(&f.mailbox, &["not", "flag", "seen"], 1, 2, acc)
+                .search_envelopes(&f.mailbox, &["is:unread"], 1, 2, acc, None)
                 .await
                 .unwrap_or_default();
             for e in envs.into_iter().take(2) {
@@ -4074,10 +4131,14 @@ async fn ntfy_envelopes(
     page_size: u32,
     rows_only: bool,
     auto_pages: u32,
+    unread_only: bool,
 ) -> axum::response::Response {
     let mut base_qs = format!("mailbox={}", urlencoding::encode(mailbox_key));
     if !query.is_empty() {
         base_qs.push_str(&format!("&q={}", urlencoding::encode(query)));
+    }
+    if unread_only {
+        base_qs.push_str("&unread_only=1");
     }
     let sources = prefs.ntfy_sources_for_key(mailbox_key);
     if sources.is_empty() {
@@ -4142,6 +4203,9 @@ async fn ntfy_envelopes(
                         continue;
                     }
                     let unread = !prefs.is_ntfy_read(&composite);
+                    if unread_only && !unread {
+                        continue;
+                    }
                     envelopes.push(EnvelopeRow {
                         id: composite.clone(),
                         subject,

@@ -1,6 +1,9 @@
 {% if offline %}
 <div class="offline-strip"><span data-i18n="mail.cached">Message en cache</span>{% if let Some(e) = error %} — {{ e }}{% endif %}</div>
 {% endif %}
+{% if let Some(e) = mark_read_error %}
+<div class="offline-strip mark-read-error"><span data-i18n="mail.mark_read_failed">Impossible de marquer comme lu</span> — {{ e }}</div>
+{% endif %}
 
 <div class="thread-view" data-msg-id="{{ id }}" data-msg-account="{{ account }}"{% if marked_read %} data-marked-read="1"{% endif %}>
   <div class="thread-title-bar">

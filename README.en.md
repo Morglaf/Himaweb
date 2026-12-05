@@ -69,7 +69,7 @@ HimaWeb does nothing on its own: it calls Pimalaya binaries (and optionally Olla
 
 | Tool                                                   | Status          | Role                                               | Quick install                                    |
 | ------------------------------------------------------| ----------------| ----------------------------------------------------| --------------------------------------------------|
-| **[Himalaya](https://github.com/pimalaya/himalaya)**   | **Required**    | Mail (accounts, folders, read, send, search…)      | See below                                        |
+| **[Himalaya](https://github.com/pimalaya/himalaya)** ≥ **3.0** | **Required**    | Mail (accounts, folders, read, send, search…)      | See below                                        |
 | **[Cardamum](https://github.com/pimalaya/cardamum)**   | Recommended     | Contacts / address suggestions                     | See below                                        |
 | **[Calendula](https://github.com/pimalaya/calendula)** | Recommended     | Calendar / events                                  | See below                                        |
 | **[Ortie](https://github.com/pimalaya/ortie)**         | Recommended     | OAuth (Gmail, Microsoft, …) from Settings          | See below                                        |
@@ -80,7 +80,9 @@ HimaWeb does nothing on its own: it calls Pimalaya binaries (and optionally Olla
 
 Without Himalaya, HimaWeb starts but shows a status page. Without Cardamum / Calendula / Ortie / Ollama / etc., the related sections are simply limited.
 
-### Install Himalaya (required)
+### Install Himalaya (required, ≥ 3.0)
+
+HimaWeb targets **Himalaya v3** (camelCase JSON, pimdir query language, no wizard). See the [v2→v3 migration guide](https://github.com/pimalaya/himalaya/blob/v3.0.0/MIGRATION.md).
 
 ```sh
 # Unix
@@ -94,15 +96,9 @@ curl -sSL https://raw.githubusercontent.com/pimalaya/himalaya/master/install.sh 
 # or Scoop: scoop install himalaya
 ```
 
-Then configure an account (once):
+The `himalaya configure` wizard is gone in v3. Start from [config.sample.toml](https://github.com/pimalaya/himalaya/blob/master/config.sample.toml) (often shipped as `share/doc/himalaya/`), or use **Settings** in HimaWeb (Thunderbird import / account editing).
 
-```sh
-himalaya
-# or
-himalaya configure
-```
-
-Typical config path: `~/.config/himalaya/config.toml` (Linux/macOS) or `%APPDATA%\himalaya\config.toml` (Windows).
+Typical config path: `~/.config/himalaya/config.toml` (Linux/macOS) or `%APPDATA%\himalaya\config.toml` (Windows). Check with `himalaya account list` then `himalaya envelope list`.
 
 ### Install Cardamum, Calendula, Ortie (recommended)
 
@@ -156,7 +152,7 @@ If a tool is not on your `PATH`:
 
 ## First launch
 
-1. Install **Himalaya** and have a valid config (`himalaya envelope list` should work).
+1. Install **Himalaya ≥ 3** and have a valid config (`himalaya account list` / `himalaya envelope list` should work).
 2. (Recommended) Install Cardamum, Calendula, Ortie, Ollama as needed.
 3. Install HimaWeb (script or `cargo install`).
 4. Run:

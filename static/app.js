@@ -248,6 +248,19 @@ document.addEventListener('htmx:beforeRequest', (ev) => {
   HWProgress.begin();
 });
 
+/** Propage le filtre « non lus » sur toutes les requêtes liste enveloppes. */
+document.addEventListener('htmx:configRequest', (ev) => {
+  const target = ev.detail && ev.detail.target;
+  if (!target || target.id !== 'envelope-list') return;
+  const hid = document.getElementById('mail-unread-only');
+  if (!hid) return;
+  if (hid.value === '1') {
+    ev.detail.parameters.unread_only = '1';
+  } else if (ev.detail.parameters && 'unread_only' in ev.detail.parameters) {
+    delete ev.detail.parameters.unread_only;
+  }
+});
+
 function hwRequestSettled(ev) {
   const xhr = ev.detail && ev.detail.xhr;
   if (xhr) {
@@ -3750,6 +3763,30 @@ window.HimaWeb = {
     } catch (_) {}
   },
 
+  isUnreadFilterActive() {
+    const hid = document.getElementById('mail-unread-only');
+    return !!(hid && hid.value === '1');
+  },
+
+  toggleUnreadFilter(btn) {
+    const hid = document.getElementById('mail-unread-only');
+    if (!hid) return;
+    const next = hid.value === '1' ? '0' : '1';
+    hid.value = next;
+    const active = next === '1';
+    if (btn) {
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      const icon = btn.querySelector('[data-lucide]');
+      if (icon) {
+        icon.setAttribute('data-lucide', active ? 'mails' : 'mail');
+        if (window.lucide) lucide.createIcons({ nodes: [btn] });
+      }
+    }
+    this.showListLoading();
+    this.reloadEnvelopeList({ fresh: true });
+  },
+
   reloadEnvelopeList({ fresh = false } = {}) {
     const listEl = document.getElementById('envelope-list');
     if (!listEl || !window.htmx) return;
@@ -3770,6 +3807,7 @@ window.HimaWeb = {
       encodeURIComponent(sort) +
       '&page=1';
     if (ac) url += '&account=' + encodeURIComponent(ac);
+    if (this.isUnreadFilterActive()) url += '&unread_only=1';
     if (fresh) url += '&fresh=1';
     window.htmx.ajax('GET', url, { target: '#envelope-list', swap: 'innerHTML' });
   },

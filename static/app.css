@@ -988,7 +988,18 @@ a.legend-item:hover {
 }
 .icon-btn:hover { background: var(--surface-2); color: var(--ink); transform: translateY(-1px); }
 .icon-btn.danger:hover { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+.icon-btn.is-active {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.icon-btn.is-active:hover {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
 .icon-btn i { width: 18px; height: 18px; }
+.offline-strip.mark-read-error {
+  color: var(--danger);
+}
 
 .envelope {
   width: 100%;

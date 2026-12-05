@@ -276,6 +276,7 @@ impl EditableAccountRow {
         mailbox_names: Vec<String>,
         copy_move: bool,
         default_move: String,
+        signature_html: String,
     ) -> Self {
         let mut names = mailbox_names;
         for alias in [&a.trash_alias, &a.sent_alias, &a.drafts_alias, &default_move] {
@@ -310,7 +311,7 @@ impl EditableAccountRow {
             mailboxes,
             copy_move,
             signature: a.signature,
-            signature_html: a.signature_html,
+            signature_html,
         }
     }
 }
@@ -520,11 +521,13 @@ async fn render_settings(state: Arc<AppState>, flash: Flash) -> axum::response::
                 .unwrap_or("")
                 .to_string();
             let boxes = boxes_by_account.get(&a.name).cloned().unwrap_or_default();
+            let signature_html = prefs_snap.signature_html_for(&a.name);
             rows.push(EditableAccountRow::from_edit(
                 a,
                 boxes,
                 copy_move,
                 default_move,
+                signature_html,
             ));
         }
         rows
@@ -1178,12 +1181,15 @@ async fn edit_account(
         form.sent_alias.as_deref(),
         form.drafts_alias.as_deref(),
         Some(form.signature.as_deref().unwrap_or("")),
-        Some(form.signature_html.as_deref().unwrap_or("")),
     ) {
         Ok(()) => {
             {
                 let mut prefs = state.prefs.lock().await;
                 prefs.set_copy_move(&form.name, copy_move);
+                prefs.set_signature_html(
+                    &form.name,
+                    form.signature_html.as_deref().unwrap_or(""),
+                );
                 let archive = form
                     .default_move
                     .as_deref()

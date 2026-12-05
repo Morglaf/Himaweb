@@ -49,6 +49,8 @@ pub fn it() -> HashMap<&'static str, &'static str> {
         ("mail.select_message", "Seleziona un messaggio"),
         ("mail.search_ph", "Cerca in tutte le caselle…"),
         ("mail.search", "Cerca"),
+        ("mail.filter_unread", "Solo non letti"),
+        ("mail.mark_read_failed", "Impossibile segnare come letto"),
         ("mail.sort", "Ordina"),
         ("mail.sort_by", "Ordina per"),
         ("mail.sort.date_desc", "Data ↓"),

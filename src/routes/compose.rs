@@ -550,11 +550,12 @@ async fn load_account_opts(state: &AppState, preferred: &str) -> Vec<AccountOpt>
             };
             let icon = prefs.account_icon(&name);
             let color = prefs.account_color(&name);
-            let (signature, signature_html) = editable
+            let signature = editable
                 .iter()
                 .find(|e| e.name == name)
-                .map(|e| (e.signature.clone(), e.signature_html.clone()))
+                .map(|e| e.signature.clone())
                 .unwrap_or_default();
+            let signature_html = prefs.signature_html_for(&name);
             AccountOpt {
                 name,
                 email,

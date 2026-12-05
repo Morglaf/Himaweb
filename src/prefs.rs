@@ -142,6 +142,9 @@ pub struct Prefs {
     /// Comptes dont le serveur refuse UID MOVE : déplacer/supprimer via COPY + purge
     #[serde(default)]
     pub imap_copy_move: std::collections::BTreeMap<String, bool>,
+    /// Signature HTML par compte (extension HimaWeb — hors config.toml Himalaya v3)
+    #[serde(default)]
+    pub signature_html: std::collections::BTreeMap<String, String>,
     /// Échelle de police (1.0 = 100 %)
     #[serde(default = "default_font_scale")]
     pub ui_font_scale: f32,
@@ -388,6 +391,7 @@ impl Default for Prefs {
             plugin_matrix: true,
             default_move: Default::default(),
             imap_copy_move: Default::default(),
+            signature_html: Default::default(),
             ui_font_scale: default_font_scale(),
             ui_radius: default_radius(),
             ui_space: default_font_scale(),
@@ -925,6 +929,24 @@ impl Prefs {
             self.imap_copy_move.insert(account.to_string(), true);
         } else {
             self.imap_copy_move.remove(account);
+        }
+    }
+
+    pub fn signature_html_for(&self, account: &str) -> String {
+        self.signature_html
+            .get(account)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default()
+    }
+
+    pub fn set_signature_html(&mut self, account: &str, html: &str) {
+        let t = html.trim();
+        if t.is_empty() {
+            self.signature_html.remove(account);
+        } else {
+            self.signature_html
+                .insert(account.to_string(), html.to_string());
         }
     }
 

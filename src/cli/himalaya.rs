@@ -279,9 +279,7 @@ impl HimalayaClient {
                 "--page-size",
                 "200",
                 "--",
-                "not",
-                "flag",
-                "seen",
+                "is:unread",
             ],
         );
         let v = self.json(&args).await?;
@@ -315,7 +313,8 @@ impl HimalayaClient {
         Ok(Self::parse_envelopes(v))
     }
 
-    /// Recherche via le DSL Himalaya (`from`, `subject`, `body`, …).
+    /// Recherche via le DSL pimdir Himalaya v3 (`from:`, `subject:`, `is:unread`, …).
+    /// `sort` est une valeur `--sort` (`newest-first`, `oldest-first`, `sender`, `title`) ou None.
     pub async fn search_envelopes(
         &self,
         mailbox: &str,
@@ -323,6 +322,7 @@ impl HimalayaClient {
         page: u32,
         page_size: u32,
         account: Option<&str>,
+        sort: Option<&str>,
     ) -> CliResult<Vec<Envelope>> {
         let page_s = page.to_string();
         let size_s = page_size.to_string();
@@ -336,10 +336,17 @@ impl HimalayaClient {
             "--page-size".into(),
             size_s,
             "--has-attachment".into(),
-            "--".into(),
         ];
-        for t in query_tokens {
-            base.push((*t).to_string());
+        if let Some(s) = sort.map(str::trim).filter(|s| !s.is_empty()) {
+            base.push("--sort".into());
+            base.push(s.to_string());
+        }
+        // Séparer options et query ; termes commençant par `-` passent après `--`.
+        if !query_tokens.is_empty() {
+            base.push("--".into());
+            for t in query_tokens {
+                base.push((*t).to_string());
+            }
         }
         let args = if let Some(a) = account {
             let mut out = vec!["--account".into(), a.to_string()];
@@ -378,11 +385,7 @@ impl HimalayaClient {
 
                 let flags = parse_flags(item.get("flags"));
 
-                let subject = display_subject(
-                    item.get("subject")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or(""),
-                );
+                let subject = display_subject(&json_string_or_empty(item.get("subject")));
 
                 let from = extract_addr(&item, "from");
                 let to = extract_addr(&item, "to");
@@ -395,7 +398,8 @@ impl HimalayaClient {
                     .unwrap_or_default();
 
                 let has_attachment = item
-                    .get("has_attachment")
+                    .get("hasAttachment")
+                    .or_else(|| item.get("has_attachment"))
                     .or_else(|| item.get("has-attachment"))
                     .or_else(|| item.get("attachments"))
                     .or_else(|| item.get("att"))
@@ -410,9 +414,14 @@ impl HimalayaClient {
                     .unwrap_or(false);
 
                 let message_id = item
-                    .get("message-id")
+                    .get("messageId")
+                    .or_else(|| item.get("message-id"))
                     .or_else(|| item.get("message_id"))
-                    .and_then(|x| x.as_str())
+                    .and_then(|x| match x {
+                        Value::String(s) => Some(s.as_str()),
+                        Value::Null => None,
+                        _ => x.as_str(),
+                    })
                     .unwrap_or("")
                     .trim()
                     .trim_matches(|c| c == '<' || c == '>')
@@ -420,7 +429,8 @@ impl HimalayaClient {
 
                 let in_reply_to = parse_id_list(
                     item
-                        .get("in-reply-to")
+                        .get("inReplyTo")
+                        .or_else(|| item.get("in-reply-to"))
                         .or_else(|| item.get("in_reply_to")),
                 );
                 let references = parse_id_list(item.get("references"));
@@ -459,217 +469,115 @@ impl HimalayaClient {
             _ => &v,
         };
 
-        // Himalaya v2: parts + html_body/text_body indices
+        // Himalaya v3 : envelope row + vue (`headers`, `text`, `html`, `parts`).
+        let headers = obj.get("headers");
         let parts = obj.get("parts").and_then(|p| p.as_array());
-        let (mut subject, mut from, mut to, mut cc, mut reply_to, mut date) = (
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-        );
 
-        if let Some(parts) = parts {
-            if let Some(root) = parts.first() {
-                if let Some(headers) = root.get("headers").and_then(|h| h.as_array()) {
-                    for h in headers {
-                        let name = h
-                            .get("name")
-                            .and_then(|n| n.as_str())
-                            .unwrap_or("")
-                            .to_ascii_lowercase();
-                        let value = h.get("value");
-                        match name.as_str() {
-                            "subject" => subject = header_text(value),
-                            "from" => from = header_address(value),
-                            "to" => to = header_address(value),
-                            "cc" => cc = header_address(value),
-                            "reply-to" => reply_to = header_address(value),
-                            "date" => date = header_date(value),
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-
-        if subject.trim().is_empty() {
-            subject = obj
-                .get("subject")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string();
+        let mut subject = json_string_or_empty(obj.get("subject"));
+        if subject.is_empty() {
+            subject = json_string_or_empty(headers.and_then(|h| h.get("subject")));
         }
         subject = display_subject(&subject);
+
+        let mut from = extract_addr(obj, "from");
         if from.is_empty() {
-            from = extract_addr(obj, "from");
+            from = extract_addr(headers.unwrap_or(&Value::Null), "from");
         }
+        let mut to = extract_addr(obj, "to");
         if to.is_empty() {
-            to = extract_addr(obj, "to");
+            to = extract_addr(headers.unwrap_or(&Value::Null), "to");
         }
+        let mut cc = extract_addr(obj, "cc");
         if cc.is_empty() {
-            cc = extract_addr(obj, "cc");
+            cc = extract_addr(headers.unwrap_or(&Value::Null), "cc");
         }
+        let mut reply_to = extract_addr(obj, "replyTo");
         if reply_to.is_empty() {
             reply_to = extract_addr(obj, "reply-to");
-            if reply_to.is_empty() {
-                reply_to = extract_addr(obj, "reply_to");
-            }
         }
+        if reply_to.is_empty() {
+            reply_to = extract_addr(obj, "reply_to");
+        }
+        if reply_to.is_empty() {
+            reply_to = extract_addr(headers.unwrap_or(&Value::Null), "replyTo");
+        }
+
+        let mut date = obj
+            .get("date")
+            .map(envelope_date_string)
+            .unwrap_or_default();
         if date.is_empty() {
-            date = obj
-                .get("date")
+            date = headers
+                .and_then(|h| h.get("date"))
                 .map(envelope_date_string)
                 .unwrap_or_default();
         }
 
         let flags = parse_flags(obj.get("flags"));
 
-        let mut body_text = obj
-            .get("text")
-            .or_else(|| obj.get("body"))
-            .or_else(|| obj.get("content"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string();
+        let body_text = json_string_or_empty(
+            obj.get("text")
+                .or_else(|| obj.get("body"))
+                .or_else(|| obj.get("content")),
+        );
+        let body_html = json_string_or_empty(obj.get("html"));
 
-        let mut body_html = obj
-            .get("html")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        // CIDs synthétiques pour les InlineBinary sans Content-ID (Apple Mail
-        // multipart/mixed : image « au milieu » du HTML).
-        let mut inline_cids: Vec<(String, String)> = Vec::new();
+        let mut attachments: Vec<AttachmentMeta> = Vec::new();
+        let mut cid_map: Vec<(String, String)> = Vec::new();
+        let mut calendar_texts: Vec<(String, String)> = Vec::new();
 
         if let Some(parts) = parts {
-            if body_text.is_empty() {
-                if let Some(indices) = obj.get("text_body").and_then(|a| a.as_array()) {
-                    body_text = assemble_text_body(parts, indices);
-                }
-            }
-            if body_html.is_empty() {
-                if let Some(indices) = obj.get("html_body").and_then(|a| a.as_array()) {
-                    let (html, cids) = assemble_html_body(parts, indices);
-                    body_html = html;
-                    inline_cids = cids;
-                }
-            }
-        }
+            for part in parts {
+                let id_str = match part.get("id") {
+                    Some(Value::String(s)) if !s.is_empty() => s.clone(),
+                    Some(Value::Number(n)) => n.to_string(),
+                    _ => continue,
+                };
+                let role = part
+                    .get("role")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
 
-        let mut attachments: Vec<AttachmentMeta> = obj
-            .get("attachments")
-            .and_then(|a| a.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .enumerate()
-                    .map(|(i, att)| {
-                        // attachments may be indices into parts
-                        if let Some(idx) = att.as_u64() {
-                            // Indices JSON parts sont 0-based ; Himalaya download attend un id 1-based.
-                            let part_id = idx + 1;
-                            let part = parts.and_then(|p| p.get(idx as usize));
-                            let filename = part
-                                .map(|p| part_filename(p))
-                                .unwrap_or_else(|| format!("attachment-{part_id}"));
-                            let mime = part
-                                .map(|p| part_mime(p))
-                                .filter(|m| !m.is_empty())
-                                .unwrap_or_else(|| "application/octet-stream".into());
-                            let size = part.map(part_size).unwrap_or(0);
-                            AttachmentMeta {
-                                id: part_id.to_string(),
-                                filename,
-                                mime,
-                                size,
-                            }
+                if let Some(cid) = part_content_id(part) {
+                    if !cid_map.iter().any(|(c, _)| c == &cid) {
+                        cid_map.push((cid, id_str.clone()));
+                    }
+                }
+
+                let is_calendar = part_looks_calendar(part);
+                // PJ UI : role attachment, ou calendrier (souvent inline / body).
+                // Les images inline restent accessibles via cid_map + attachment download.
+                if role == "attachment" || is_calendar {
+                    let mime = part_mime(part);
+                    let mut filename = part_filename(part);
+                    if filename == "attachment" && is_calendar {
+                        filename = "invite.ics".into();
+                    }
+                    let mime_out = if mime.is_empty() {
+                        if is_calendar {
+                            "text/calendar".into()
                         } else {
-                            // Objet : `id` est déjà l'id MIME 1-based ; sinon repli 1-based.
-                            let mut mime = att
-                                .get("mime")
-                                .or_else(|| att.get("type"))
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("application/octet-stream")
-                                .to_string();
-                            let id = att
-                                .get("id")
-                                .or_else(|| att.get("index"))
-                                .map(|x| match x {
-                                    Value::String(s) => s.clone(),
-                                    Value::Number(n) => n.to_string(),
-                                    _ => (i + 1).to_string(),
-                                })
-                                .unwrap_or_else(|| (i + 1).to_string());
-                            let mut size = att.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
-                            let mut filename = att
-                                .get("filename")
-                                .or_else(|| att.get("name"))
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("attachment")
-                                .to_string();
-                            // Enrichir depuis la part MIME (id 1-based).
-                            if let (Some(parts), Ok(n)) = (parts, id.parse::<usize>()) {
-                                if n > 0 {
-                                    if let Some(p) = parts.get(n - 1) {
-                                        if mime == "application/octet-stream" {
-                                            let pm = part_mime(p);
-                                            if !pm.is_empty() {
-                                                mime = pm;
-                                            }
-                                        }
-                                        if size == 0 {
-                                            size = part_size(p);
-                                        }
-                                        if filename == "attachment"
-                                            || filename.starts_with("attachment-")
-                                        {
-                                            let fnm = part_filename(p);
-                                            if fnm != "attachment" {
-                                                filename = fnm;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            AttachmentMeta {
-                                id,
-                                filename,
-                                mime,
-                                size,
-                            }
+                            "application/octet-stream".into()
                         }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let (calendar_atts, calendar_texts) = parts
-            .map(|p| collect_calendar_parts(p.as_slice()))
-            .unwrap_or_default();
-        for ca in calendar_atts {
-            if !attachments.iter().any(|a| a.id == ca.id) {
-                attachments.push(ca);
-            } else if let Some(existing) = attachments.iter_mut().find(|a| a.id == ca.id) {
-                if existing.mime == "application/octet-stream"
-                    || !existing.mime.to_ascii_lowercase().contains("calendar")
-                {
-                    existing.mime = ca.mime;
+                    } else {
+                        mime
+                    };
+                    if !attachments.iter().any(|a| a.id == id_str) {
+                        attachments.push(AttachmentMeta {
+                            id: id_str.clone(),
+                            filename,
+                            mime: mime_out,
+                            size: part_size(part),
+                        });
+                    }
                 }
-                if existing.filename == "attachment" || existing.filename.starts_with("attachment-")
-                {
-                    existing.filename = ca.filename;
-                }
-            }
-        }
 
-        let mut cid_map = parts
-            .map(|p| collect_cid_map(p))
-            .unwrap_or_default();
-        for (cid, id) in inline_cids {
-            if !cid_map.iter().any(|(c, _)| c == &cid) {
-                cid_map.push((cid, id));
+                if is_calendar {
+                    if let Some(ical) = part_calendar_text(part) {
+                        calendar_texts.push((id_str, ical));
+                    }
+                }
             }
         }
 
@@ -735,9 +643,7 @@ impl HimalayaClient {
                     "--page-size",
                     "100",
                     "--",
-                    "not",
-                    "flag",
-                    "seen",
+                    "is:unread",
                 ],
             );
             let v = self.json(&args).await?;
@@ -1045,6 +951,7 @@ impl HimalayaClient {
         arr.into_iter()
             .enumerate()
             .filter_map(|(i, att)| {
+                // v3 liste souvent attachment + inline ; on garde les deux (UI filtre).
                 let id = att
                     .get("id")
                     .or_else(|| att.get("index"))
@@ -1059,14 +966,22 @@ impl HimalayaClient {
                 let filename = att
                     .get("filename")
                     .or_else(|| att.get("name"))
-                    .and_then(|x| x.as_str())
+                    .and_then(|x| match x {
+                        Value::String(s) => Some(s.as_str()),
+                        Value::Null => None,
+                        _ => x.as_str(),
+                    })
                     .unwrap_or("attachment")
                     .to_string();
                 let mime = att
                     .get("mime")
                     .or_else(|| att.get("type"))
                     .or_else(|| att.get("content_type"))
-                    .and_then(|x| x.as_str())
+                    .and_then(|x| match x {
+                        Value::String(s) => Some(s.as_str()),
+                        Value::Null => None,
+                        _ => x.as_str(),
+                    })
                     .unwrap_or("application/octet-stream")
                     .to_string();
                 let size = att.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -1969,24 +1884,6 @@ fn parse_id_list(v: Option<&Value>) -> Vec<String> {
     }
 }
 
-fn part_body_text(parts: &[Value], idx: usize) -> String {
-    parts
-        .get(idx)
-        .and_then(|p| p.get("body"))
-        .and_then(body_text_str)
-        .unwrap_or("")
-        .to_string()
-}
-
-fn part_body_html(parts: &[Value], idx: usize) -> String {
-    parts
-        .get(idx)
-        .and_then(|p| p.get("body"))
-        .and_then(body_html_str)
-        .unwrap_or("")
-        .to_string()
-}
-
 fn body_text_str(body: &Value) -> Option<&str> {
     body.get("Text")
         .or_else(|| body.get("text"))
@@ -1997,105 +1894,6 @@ fn body_html_str(body: &Value) -> Option<&str> {
     body.get("Html")
         .or_else(|| body.get("html"))
         .and_then(|t| t.as_str())
-}
-
-/// Himalaya peut lister plusieurs indices dans `html_body` : fragments HTML
-/// entrelacés d’images `InlineBinary` sans Content-ID (Apple Mail).
-fn assemble_html_body(parts: &[Value], indices: &[Value]) -> (String, Vec<(String, String)>) {
-    let mut chunks: Vec<String> = Vec::new();
-    let mut synthetic_cids: Vec<(String, String)> = Vec::new();
-
-    for idx_v in indices {
-        let Some(idx) = idx_v.as_u64().map(|n| n as usize) else {
-            continue;
-        };
-        let Some(part) = parts.get(idx) else {
-            continue;
-        };
-        let body = part.get("body");
-
-        if let Some(html) = body.and_then(body_html_str) {
-            chunks.push(html_body_inner(html));
-            continue;
-        }
-        if let Some(text) = body.and_then(body_text_str) {
-            let t = text.trim();
-            if !t.is_empty() {
-                chunks.push(format!(
-                    "<pre class=\"msg-plain\">{}</pre>",
-                    html_escape_minimal(t)
-                ));
-            }
-            continue;
-        }
-        // Image inline sans cid : injecter un cid synthétique mappé sur l’id 1-based.
-        let mime = part_mime(part).to_ascii_lowercase();
-        if mime.starts_with("image/")
-            && body.is_some_and(|b| {
-                b.get("InlineBinary").is_some()
-                    || b.get("inline_binary").is_some()
-                    || b.get("Binary").is_some()
-                    || b.get("binary").is_some()
-            })
-        {
-            let id = (idx + 1).to_string();
-            let cid = format!("hima-inline-{id}");
-            synthetic_cids.push((cid.clone(), id));
-            let alt = html_escape_minimal(&part_filename(part));
-            chunks.push(format!(r#"<img src="cid:{cid}" alt="{alt}">"#));
-        }
-    }
-
-    if chunks.is_empty() {
-        return (String::new(), synthetic_cids);
-    }
-    if chunks.len() == 1 && synthetic_cids.is_empty() {
-        // Une seule part HTML : conserver le document tel quel.
-        let idx = indices
-            .first()
-            .and_then(|x| x.as_u64())
-            .map(|n| n as usize)
-            .unwrap_or(0);
-        return (part_body_html(parts, idx), synthetic_cids);
-    }
-    (format!("<div class=\"msg-mime-parts\">{}</div>", chunks.join("\n")), synthetic_cids)
-}
-
-fn assemble_text_body(parts: &[Value], indices: &[Value]) -> String {
-    let mut out = String::new();
-    for idx_v in indices {
-        let Some(idx) = idx_v.as_u64().map(|n| n as usize) else {
-            continue;
-        };
-        let t = part_body_text(parts, idx);
-        if t.is_empty() {
-            continue;
-        }
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
-        out.push_str(&t);
-    }
-    out
-}
-
-/// Contenu utile d’un fragment HTML (souvent un document complet par part Apple Mail).
-fn html_body_inner(html: &str) -> String {
-    static BODY_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = BODY_RE.get_or_init(|| {
-        regex::Regex::new(r"(?is)<body[^>]*>(.*?)</body>").expect("body re")
-    });
-    if let Some(caps) = re.captures(html) {
-        return caps[1].to_string();
-    }
-    html.to_string()
-}
-
-fn html_escape_minimal(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 fn content_type_attr<'a>(headers: &'a [Value], header_names: &[&str], attr_names: &[&str]) -> Option<&'a str> {
@@ -2122,6 +1920,17 @@ fn content_type_attr<'a>(headers: &'a [Value], header_names: &[&str], attr_names
 }
 
 fn part_filename(part: &Value) -> String {
+    // Himalaya v3 : champ plat `filename` (null si absent)
+    if let Some(s) = part
+        .get("filename")
+        .or_else(|| part.get("name"))
+        .and_then(|x| x.as_str())
+    {
+        let t = s.trim();
+        if !t.is_empty() {
+            return decode_mime_filename(t);
+        }
+    }
     if let Some(headers) = part.get("headers").and_then(|h| h.as_array()) {
         if let Some(v) = content_type_attr(
             headers,
@@ -2164,6 +1973,9 @@ fn decode_mime_filename(raw: &str) -> String {
 }
 
 fn part_size(part: &Value) -> u64 {
+    if let Some(n) = part.get("size").and_then(|x| x.as_u64()) {
+        return n;
+    }
     let Some(body) = part.get("body") else {
         return 0;
     };
@@ -2301,40 +2113,6 @@ fn part_looks_calendar(part: &Value) -> bool {
     part_calendar_text(part).is_some()
 }
 
-/// Parts calendrier (souvent inline Teams / METHOD:REQUEST) + corps iCal si présent.
-fn collect_calendar_parts(parts: &[Value]) -> (Vec<AttachmentMeta>, Vec<(String, String)>) {
-    let mut atts = Vec::new();
-    let mut texts = Vec::new();
-    for (i, part) in parts.iter().enumerate() {
-        if !part_looks_calendar(part) {
-            continue;
-        }
-        let id = (i + 1).to_string();
-        let mut filename = part_filename(part);
-        if filename == "attachment" {
-            filename = "invite.ics".into();
-        }
-        let mime = {
-            let m = part_mime(part);
-            if m.is_empty() {
-                "text/calendar".into()
-            } else {
-                m
-            }
-        };
-        if let Some(ical) = part_calendar_text(part) {
-            texts.push((id.clone(), ical));
-        }
-        atts.push(AttachmentMeta {
-            id,
-            filename,
-            mime,
-            size: 0,
-        });
-    }
-    (atts, texts)
-}
-
 fn normalize_cid(raw: &str) -> String {
     raw.trim()
         .trim_matches(|c| c == '<' || c == '>')
@@ -2343,6 +2121,19 @@ fn normalize_cid(raw: &str) -> String {
 }
 
 fn part_content_id(part: &Value) -> Option<String> {
+    // Himalaya v3 : `contentId` plat
+    if let Some(s) = part
+        .get("contentId")
+        .or_else(|| part.get("content_id"))
+        .or_else(|| part.get("content-id"))
+        .or_else(|| part.get("cid"))
+        .and_then(|x| x.as_str())
+    {
+        let n = normalize_cid(s);
+        if !n.is_empty() {
+            return Some(n);
+        }
+    }
     let headers = part.get("headers").and_then(|h| h.as_array())?;
     for h in headers {
         let name = h.get("name").and_then(|n| n.as_str()).unwrap_or("");
@@ -2391,21 +2182,6 @@ fn part_content_id(part: &Value) -> Option<String> {
     None
 }
 
-fn collect_cid_map(parts: &[Value]) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for (i, part) in parts.iter().enumerate() {
-        if let Some(cid) = part_content_id(part) {
-            out.push((cid, (i + 1).to_string()));
-        }
-        if let Some(children) = part.get("parts").and_then(|p| p.as_array()) {
-            // Parts imbriquées : ids 1-based sur l'index global si la liste est plate côté Himalaya.
-            // Sinon on ignore (les installs courantes exposent un tableau plat).
-            let _ = children;
-        }
-    }
-    out
-}
-
 fn header_text(value: Option<&Value>) -> String {
     let Some(value) = value else {
         return String::new();
@@ -2417,31 +2193,6 @@ fn header_text(value: Option<&Value>) -> String {
         return s.to_string();
     }
     String::new()
-}
-
-fn header_address(value: Option<&Value>) -> String {
-    let Some(value) = value else {
-        return String::new();
-    };
-    if let Some(list) = value.pointer("/Address/List").and_then(|a| a.as_array()) {
-        return list
-            .iter()
-            .filter_map(|x| {
-                let email = x
-                    .get("address")
-                    .or_else(|| x.get("email"))
-                    .and_then(|e| e.as_str())?;
-                let name = x.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                Some(if name.is_empty() {
-                    email.to_string()
-                } else {
-                    format!("{name} <{email}>")
-                })
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-    }
-    header_text(Some(value))
 }
 
 fn envelope_date_string(value: &Value) -> String {
@@ -2482,6 +2233,14 @@ fn header_date(value: Option<&Value>) -> String {
         return format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}");
     }
     header_text(Some(value))
+}
+
+fn json_string_or_empty(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Null) | None => String::new(),
+        Some(other) => other.as_str().unwrap_or("").to_string(),
+    }
 }
 
 fn extract_addr(item: &Value, key: &str) -> String {
@@ -2547,129 +2306,139 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn part_html(html: &str) -> Value {
-        json!({
-            "headers": [{"name": "content_type", "value": {"ContentType": {"c_type": "text", "c_subtype": "html", "attributes": []}}}],
-            "body": {"Html": html}
-        })
-    }
-
-    fn part_inline_png(filename: &str, nbytes: usize) -> Value {
-        let bytes: Vec<u8> = vec![0u8; nbytes];
-        json!({
-            "headers": [
-                {"name": "content_disposition", "value": {"ContentType": {"c_type": "inline", "c_subtype": null, "attributes": [{"name": "filename", "value": filename}]}}},
-                {"name": "content_type", "value": {"ContentType": {"c_type": "image", "c_subtype": "png", "attributes": [{"name": "name", "value": filename}]}}}
-            ],
-            "body": {"InlineBinary": bytes}
-        })
-    }
-
-    fn part_pdf(filename: &str, nbytes: usize) -> Value {
-        let bytes: Vec<u8> = vec![0u8; nbytes];
-        json!({
-            "headers": [
-                {"name": "content_disposition", "value": {"ContentType": {"c_type": "inline", "c_subtype": null, "attributes": [{"name": "filename", "value": filename}]}}},
-                {"name": "content_type", "value": {"ContentType": {"c_type": "application", "c_subtype": "pdf", "attributes": [{"name": "name", "value": filename}]}}}
-            ],
-            "body": {"Binary": bytes}
-        })
-    }
-
-    fn part_image_with_cid(filename: &str, cid: &str, nbytes: usize) -> Value {
-        let bytes: Vec<u8> = vec![0u8; nbytes];
-        json!({
-            "headers": [
-                {"name": "content_type", "value": {"ContentType": {"c_type": "image", "c_subtype": "png", "attributes": [{"name": "name", "value": filename}]}}},
-                {"name": "content_disposition", "value": {"ContentType": {"c_type": "inline", "c_subtype": null, "attributes": [{"name": "filename", "value": filename}]}}},
-                {"name": "content_id", "value": {"Text": cid}}
-            ],
-            "body": {"Binary": bytes}
-        })
-    }
-
     #[test]
-    fn apple_mail_mixed_assembles_html_and_inline_images() {
-        // Structure type mailbrut : html_body = [html, img, html, pdf_not_here, html, img, html]
-        let parts = vec![
-            json!({"headers": [], "body": {"Multipart": []}}),
-            json!({"headers": [], "body": {"Multipart": []}}),
-            json!({"headers": [], "body": {"Text": "plain"}}),
-            json!({"headers": [], "body": {"Multipart": []}}),
-            part_html("<html><body><p>Avant</p></body></html>"),
-            part_inline_png("EURETES.png", 5000),
-            part_html("<html><body><p>Apres</p></body></html>"),
-            part_pdf("programme.pdf", 12_000),
-            part_html("<html><body><p>Suite</p></body></html>"),
-            part_inline_png("sig.png", 3000),
-            part_html("<html><body><p>Sign</p></body></html>"),
-        ];
+    fn parse_message_v3_html_text_and_attachments() {
         let v = json!({
-            "html_body": [4, 5, 6, 8, 9, 10],
-            "text_body": [2],
-            "attachments": [5, 7, 9],
-            "parts": parts
+            "id": "1",
+            "messageId": "msg@example.org",
+            "inReplyTo": [],
+            "flags": [{"raw": "\\Seen", "iana": "seen"}],
+            "subject": "Hello",
+            "from": [{"name": "Alice", "email": "alice@example.org"}],
+            "to": [{"name": null, "email": "me@example.org"}],
+            "date": "2026-11-19T09:15:00+01:00",
+            "size": 355,
+            "hasAttachment": true,
+            "etag": null,
+            "headers": {
+                "subject": "Hello",
+                "from": [{"name": "Alice", "email": "alice@example.org"}],
+                "to": [{"name": null, "email": "me@example.org"}],
+                "cc": [],
+                "bcc": [],
+                "replyTo": [{"name": null, "email": "reply@example.org"}],
+                "date": "2026-11-19T09:15:00+01:00"
+            },
+            "text": "Avant plain",
+            "html": "<html><body><p>Avant</p><img src=\"cid:img1@x\"><p>Apres</p></body></html>",
+            "parts": [
+                {
+                    "id": "1",
+                    "role": "body",
+                    "mime": "text/plain",
+                    "filename": null,
+                    "size": 11,
+                    "contentId": null,
+                    "charset": "utf-8",
+                    "method": null
+                },
+                {
+                    "id": "2",
+                    "role": "body",
+                    "mime": "text/html",
+                    "filename": null,
+                    "size": 80,
+                    "contentId": null,
+                    "charset": "utf-8",
+                    "method": null
+                },
+                {
+                    "id": "3",
+                    "role": "inline",
+                    "mime": "image/png",
+                    "filename": "EURETES.png",
+                    "size": 5000,
+                    "contentId": "img1@x",
+                    "charset": null,
+                    "method": null
+                },
+                {
+                    "id": "4",
+                    "role": "attachment",
+                    "mime": "application/pdf",
+                    "filename": "programme.pdf",
+                    "size": 12000,
+                    "contentId": null,
+                    "charset": null,
+                    "method": null
+                }
+            ]
         });
         let msg = HimalayaClient::parse_message("1", v);
-        assert!(msg.body_html.contains("Avant"), "html={}", msg.body_html);
-        assert!(msg.body_html.contains("Apres"), "html={}", msg.body_html);
+        assert_eq!(msg.subject, "Hello");
+        assert!(msg.from.contains("alice@example.org"));
+        assert!(msg.reply_to.contains("reply@example.org"));
+        assert!(msg.body_html.contains("Avant"));
+        assert!(msg.body_html.contains("Apres"));
+        assert_eq!(msg.body_text, "Avant plain");
         assert!(
-            msg.body_html.contains("cid:hima-inline-6"),
-            "missing synthetic cid, html={}",
-            msg.body_html
-        );
-        assert!(
-            msg.cid_map.iter().any(|(c, id)| c == "hima-inline-6" && id == "6"),
+            msg.cid_map.iter().any(|(c, id)| c == "img1@x" && id == "3"),
             "cid_map={:?}",
             msg.cid_map
         );
-        assert_eq!(msg.attachments.len(), 3);
-        let pdf = msg.attachments.iter().find(|a| a.id == "8").expect("pdf id 8");
+        assert_eq!(msg.attachments.len(), 1);
+        let pdf = &msg.attachments[0];
+        assert_eq!(pdf.id, "4");
         assert_eq!(pdf.mime, "application/pdf");
         assert_eq!(pdf.filename, "programme.pdf");
         assert_eq!(pdf.size, 12_000);
-        let img = msg.attachments.iter().find(|a| a.id == "6").expect("img");
-        assert_eq!(img.mime, "image/png");
-        assert_eq!(img.size, 5000);
+        assert!(msg.flags.iter().any(|f| f == "seen"));
     }
 
     #[test]
-    fn related_cid_image_mapped() {
-        let parts = vec![
-            json!({"headers": [], "body": {"Multipart": []}}),
-            json!({"headers": [], "body": {"Multipart": []}}),
-            json!({"headers": [], "body": {"Text": "hi"}}),
-            part_html(
-                r#"<html><body><p>Hello</p><img src="cid:part1.abc@gmail.com"></body></html>"#,
-            ),
-            part_image_with_cid("visual.png", "part1.abc@gmail.com", 100_000),
-        ];
+    fn parse_envelopes_v3_camel_case_and_null_subject() {
         let v = json!({
-            "html_body": [3],
-            "text_body": [2],
-            "attachments": [4],
-            "parts": parts
+            "envelopes": [{
+                "id": "2",
+                "messageId": "slides@example.org",
+                "inReplyTo": ["parent@example.org"],
+                "flags": [],
+                "subject": null,
+                "from": [{"name": "Alice", "email": "alice@example.org"}],
+                "to": [{"name": null, "email": "me@example.org"}],
+                "date": "2026-11-19T09:15:00+01:00",
+                "size": 355,
+                "hasAttachment": true
+            }],
+            "nextPage": null,
+            "total": null,
+            "errors": []
         });
-        let msg = HimalayaClient::parse_message("2", v);
-        assert!(msg.body_html.contains("cid:part1.abc@gmail.com") || msg.body_html.contains("Hello"));
-        assert!(
-            msg.cid_map
-                .iter()
-                .any(|(c, id)| c == "part1.abc@gmail.com" && id == "5"),
-            "cid_map={:?}",
-            msg.cid_map
-        );
-        assert_eq!(msg.attachments[0].id, "5");
-        assert_eq!(msg.attachments[0].mime, "image/png");
-        assert_eq!(msg.attachments[0].size, 100_000);
-        assert_eq!(msg.attachments[0].filename, "visual.png");
+        let envs = HimalayaClient::parse_envelopes(v);
+        assert_eq!(envs.len(), 1);
+        assert_eq!(envs[0].id, "2");
+        assert!(envs[0].has_attachment);
+        assert_eq!(envs[0].message_id, "slides@example.org");
+        assert_eq!(envs[0].in_reply_to, vec!["parent@example.org"]);
+        assert_eq!(envs[0].subject, "(sans objet)");
+        assert!(envs[0].from.contains("alice@example.org"));
     }
 
     #[test]
-    fn part_mime_reads_c_type() {
-        let p = part_inline_png("x.png", 10);
+    fn part_flat_v3_fields() {
+        let p = json!({
+            "id": "5",
+            "role": "inline",
+            "mime": "image/png",
+            "filename": "x.png",
+            "size": 10,
+            "contentId": "cid@x",
+            "charset": null,
+            "method": null
+        });
         assert_eq!(part_mime(&p), "image/png");
         assert_eq!(part_filename(&p), "x.png");
         assert_eq!(part_size(&p), 10);
+        assert_eq!(part_content_id(&p).as_deref(), Some("cid@x"));
     }
 }

@@ -49,6 +49,8 @@ pub fn es() -> HashMap<&'static str, &'static str> {
         ("mail.select_message", "Selecciona un mensaje"),
         ("mail.search_ph", "Buscar en todos los buzones…"),
         ("mail.search", "Buscar"),
+        ("mail.filter_unread", "Solo no leídos"),
+        ("mail.mark_read_failed", "No se pudo marcar como leído"),
         ("mail.sort", "Ordenar"),
         ("mail.sort_by", "Ordenar por"),
         ("mail.sort.date_desc", "Fecha ↓"),

@@ -440,8 +440,8 @@ async fn search_results(
         return Html(html).into_response();
     }
 
-    let mut tokens = filter_tokens;
-    tokens.extend(sort.order_tokens());
+    let tokens = filter_tokens;
+    let himalaya_sort = sort.himalaya_sort();
 
     if !state.himalaya_available {
         let html = SearchResultsTemplate {
@@ -556,7 +556,14 @@ async fn search_results(
             let token_refs: Vec<&str> = tokens.iter().map(|s| s.as_str()).collect();
             let res = state
                 .himalaya
-                .search_envelopes(&mailbox, &token_refs, 1, page_size, Some(&acc))
+                .search_envelopes(
+                    &mailbox,
+                    &token_refs,
+                    1,
+                    page_size,
+                    Some(&acc),
+                    himalaya_sort,
+                )
                 .await;
             (acc, mailbox, color, label, icon, res)
         });

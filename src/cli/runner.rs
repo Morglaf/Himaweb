@@ -124,23 +124,22 @@ impl CliRunner {
 
         if !output.status.success() {
             let code = output.status.code().unwrap_or(-1);
-            // Some CLIs still emit JSON on stderr/stdout when failing
             if let Ok(v) = serde_json::from_str::<Value>(&stdout) {
-                if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
-                    let detail = v
-                        .get("sources")
-                        .and_then(|s| s.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|x| x.as_str())
-                                .collect::<Vec<_>>()
-                                .join(" | ")
-                        })
-                        .filter(|s| !s.is_empty());
-                    return Err(CliError::Message(match detail {
-                        Some(d) => format!("{err}: {d}"),
-                        None => err.to_string(),
-                    }));
+                // Himalaya v3 : exit 3 + JSON utile (listes partielles, receipts…).
+                if json_has_usable_payload(&v) {
+                    if let Some(errs) = v.get("errors").and_then(|e| e.as_array()) {
+                        if !errs.is_empty() {
+                            tracing::warn!(
+                                exit = code,
+                                errors = %errs.len(),
+                                "himalaya: résultat partiel (exit {code})"
+                            );
+                        }
+                    }
+                    return Ok(v);
+                }
+                if let Some(msg) = format_himalaya_error(&v) {
+                    return Err(CliError::Message(msg));
                 }
             }
             let msg = if !stderr.is_empty() {
@@ -236,6 +235,14 @@ impl CliRunner {
 
         if !result.status.success() {
             let code = result.status.code().unwrap_or(-1);
+            if let Ok(v) = serde_json::from_str::<Value>(&stdout) {
+                if json_has_usable_payload(&v) {
+                    return Ok(v);
+                }
+                if let Some(msg) = format_himalaya_error(&v) {
+                    return Err(CliError::Message(msg));
+                }
+            }
             let msg = if !stderr.is_empty() { stderr } else { stdout };
             return Err(CliError::Exit { code, stderr: msg });
         }
@@ -246,4 +253,73 @@ impl CliRunner {
         serde_json::from_str(&stdout).map_err(|e| CliError::Json(e.to_string()))
     }
 
+}
+
+/// Charge utile Himalaya v3 encore exploitable malgré un exit non-nul (souvent 3).
+fn json_has_usable_payload(v: &Value) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    // Erreur pure : ne pas traiter comme succès partiel.
+    if obj.contains_key("error") && !obj.contains_key("envelopes") && !obj.contains_key("id") {
+        return false;
+    }
+    if obj.get("envelopes").and_then(|e| e.as_array()).is_some() {
+        return true;
+    }
+    if obj.get("attachments").and_then(|e| e.as_array()).is_some() {
+        return true;
+    }
+    if obj.get("accounts").and_then(|e| e.as_array()).is_some() {
+        return true;
+    }
+    if obj.get("mailboxes").and_then(|e| e.as_array()).is_some()
+        || obj.get("folders").and_then(|e| e.as_array()).is_some()
+    {
+        return true;
+    }
+    // message read / write receipts
+    if obj.contains_key("text") || obj.contains_key("html") || obj.contains_key("parts") {
+        return true;
+    }
+    if obj.contains_key("id")
+        || obj.contains_key("ids")
+        || obj.contains_key("count")
+        || obj.contains_key("saved")
+        || obj.contains_key("sent")
+    {
+        return true;
+    }
+    false
+}
+
+fn format_himalaya_error(v: &Value) -> Option<String> {
+    let err = v.get("error").and_then(|e| e.as_str())?;
+    let code = v
+        .get("code")
+        .and_then(|c| match c {
+            Value::String(s) => Some(s.clone()),
+            Value::Null => None,
+            other => other.as_str().map(str::to_string),
+        })
+        .filter(|s| !s.is_empty());
+    let detail = v
+        .get("sources")
+        .and_then(|s| s.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        })
+        .filter(|s| !s.is_empty());
+    let mut msg = match code {
+        Some(c) => format!("[{c}] {err}"),
+        None => err.to_string(),
+    };
+    if let Some(d) = detail {
+        msg.push_str(": ");
+        msg.push_str(&d);
+    }
+    Some(msg)
 }

@@ -466,6 +466,12 @@ async fn home(
                        placeholder="Recherche dans toutes les boîtes…"
                        data-i18n-placeholder="mail.search_ph"
                        autocomplete="off" />
+                <button type="button" id="mail-unread-filter" class="icon-btn"
+                        title="Non lus seulement" data-i18n-title="mail.filter_unread"
+                        aria-pressed="false"
+                        onclick="window.HimaWeb &amp;&amp; HimaWeb.toggleUnreadFilter &amp;&amp; HimaWeb.toggleUnreadFilter(this)">
+                  <i data-lucide="mail"></i>
+                </button>
                 <button class="icon-btn" type="submit" title="Recherche" data-i18n-title="mail.search">
                   <i data-lucide="search"></i>
                 </button>
@@ -490,6 +496,7 @@ async fn home(
                 <div id="mail-sort-ctx" hidden>
                   <input type="hidden" name="mailbox" id="current-mailbox" value="{mailbox}" />
                   <input type="hidden" name="account" id="current-account" value="{account_val}" />
+                  <input type="hidden" name="unread_only" id="mail-unread-only" value="0" />
                 </div>
                 {ai_summary_btn}
                 <button class="icon-btn" title="Rafraîchir" data-i18n-title="common.refresh"

@@ -108,6 +108,20 @@ impl AppState {
         let mut prefs = Prefs::load().normalize();
         let _ = crate::config_fix::migrate_cardamum_config();
         let _ = crate::config_fix::migrate_calendula_config();
+        // Himalaya v3 refuse signature-html : sortir vers prefs puis purge TOML.
+        if let Ok(extracted) = crate::accounts_config::migrate_signature_html_out_of_himalaya_config()
+        {
+            let mut dirty = false;
+            for (name, html) in extracted {
+                if prefs.signature_html_for(&name).is_empty() && !html.trim().is_empty() {
+                    prefs.set_signature_html(&name, &html);
+                    dirty = true;
+                }
+            }
+            if dirty {
+                let _ = prefs.save();
+            }
+        }
         // Anciennes versions injectaient himaweb-archive dans config.toml — on nettoie.
         let _ = data_backup::strip_archive_from_main_himalaya_config();
         if !data_backup::is_archive_account(prefs.selected_account()) {

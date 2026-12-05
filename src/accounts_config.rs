@@ -22,8 +22,6 @@ pub struct AccountEdit {
     pub drafts_alias: String,
     /// Signature texte (clé Himalaya / himalaya-tui)
     pub signature: String,
-    /// Signature HTML (extension HimaWeb)
-    pub signature_html: String,
 }
 
 pub fn list_editable_accounts() -> Result<Vec<AccountEdit>, String> {
@@ -68,11 +66,49 @@ pub fn list_editable_accounts() -> Result<Vec<AccountEdit>, String> {
             sent_alias: get_str(t, &["mailbox", "alias", "sent"]),
             drafts_alias: get_str(t, &["mailbox", "alias", "drafts"]),
             signature: get_str(t, &["signature"]),
-            signature_html: get_str(t, &["signature-html"]),
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
+}
+
+/// Himalaya v3 refuse `signature-html` (clé HimaWeb). Extrait vers un map et purge le TOML.
+/// Retourne les signatures trouvées (compte → html) pour fusion dans les prefs.
+pub fn migrate_signature_html_out_of_himalaya_config(
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let path = prefs::himalaya_config_path();
+    if !path.exists() {
+        return Ok(Default::default());
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let mut doc: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| e.to_string())?;
+    let mut extracted = std::collections::BTreeMap::new();
+    let mut changed = false;
+    {
+        let Some(accounts) = doc.get_mut("accounts").and_then(|a| a.as_table_mut()) else {
+            return Ok(extracted);
+        };
+        for (name, item) in accounts.iter_mut() {
+            let Some(t) = item.as_table_mut() else { continue };
+            let html = get_str(t, &["signature-html"]);
+            if t.remove("signature-html").is_some() {
+                changed = true;
+                if !html.trim().is_empty() {
+                    extracted.insert(name.to_string(), html);
+                }
+            }
+        }
+    }
+    if changed {
+        let bak = PathBuf::from(format!("{}.bak", path.display()));
+        let _ = std::fs::copy(&path, &bak);
+        std::fs::write(&path, doc.to_string()).map_err(|e| e.to_string())?;
+        tracing::info!(
+            "migré signature-html hors config Himalaya ({} compte(s))",
+            extracted.len()
+        );
+    }
+    Ok(extracted)
 }
 
 pub fn update_account(
@@ -90,7 +126,6 @@ pub fn update_account(
     sent_alias: Option<&str>,
     drafts_alias: Option<&str>,
     signature: Option<&str>,
-    signature_html: Option<&str>,
 ) -> Result<(), String> {
     let path = prefs::himalaya_config_path();
     let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
@@ -175,20 +210,17 @@ pub fn update_account(
             account.insert("default", Item::Value(Value::from(true)));
         }
         set_optional_string(account, &["signature"], signature);
-        set_optional_string(account, &["signature-html"], signature_html);
-        // Delim RFC 3676 si une signature (texte ou HTML) est présente
-        let has_sig = signature.map(str::trim).filter(|s| !s.is_empty()).is_some()
-            || signature_html
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_some();
+        // Delim RFC 3676 si une signature texte est présente
+        let has_sig = signature.map(str::trim).filter(|s| !s.is_empty()).is_some();
         if has_sig {
             if get_str(account, &["signature-delim"]).is_empty() {
                 set_path(account, &["signature-delim"], "-- \n");
             }
-        } else if signature.is_some() || signature_html.is_some() {
+        } else if signature.is_some() {
             remove_path(account, &["signature-delim"]);
         }
+        // Himalaya v3 refuse les clés inconnues : ne jamais écrire signature-html ici.
+        remove_path(account, &["signature-html"]);
     }
 
     let bak = PathBuf::from(format!("{}.bak", path.display()));

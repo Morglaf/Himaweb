@@ -49,6 +49,8 @@ pub fn de() -> HashMap<&'static str, &'static str> {
         ("mail.select_message", "Nachricht auswählen"),
         ("mail.search_ph", "Alle Postfächer durchsuchen…"),
         ("mail.search", "Suchen"),
+        ("mail.filter_unread", "Nur Ungelesene"),
+        ("mail.mark_read_failed", "Konnte nicht als gelesen markiert werden"),
         ("mail.sort", "Sortieren"),
         ("mail.sort_by", "Sortieren nach"),
         ("mail.sort.date_desc", "Datum ↓"),
