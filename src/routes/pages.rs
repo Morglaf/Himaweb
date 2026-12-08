@@ -99,48 +99,6 @@ struct SideCalOpt {
     color: String,
 }
 
-fn format_event_when(start: &str) -> String {
-    // Formats courants: 20260930T100000Z, 20260930, 2026-09-30T10:00:00, 2026-09-30
-    let s = start.trim();
-    let (date, time) = if s.len() >= 15 && s.as_bytes().get(8) == Some(&b'T') {
-        // YYYYMMDDTHHMMSS…
-        let d = &s[0..8];
-        let t = &s[9..];
-        (
-            format!("{}/{}/{}", &d[6..8], &d[4..6], &d[0..4]),
-            if t.len() >= 4 {
-                format!("{}:{}", &t[0..2], &t[2..4])
-            } else {
-                String::new()
-            },
-        )
-    } else if s.len() >= 8 && s.as_bytes().get(4) != Some(&b'-') && s[..8].chars().all(|c| c.is_ascii_digit()) {
-        let d = &s[0..8];
-        (format!("{}/{}/{}", &d[6..8], &d[4..6], &d[0..4]), String::new())
-    } else if s.len() >= 10 && s.as_bytes().get(4) == Some(&b'-') {
-        let d = &s[0..10]; // YYYY-MM-DD
-        let parts: Vec<_> = d.split('-').collect();
-        let date = if parts.len() == 3 {
-            format!("{}/{}/{}", parts[2], parts[1], parts[0])
-        } else {
-            d.to_string()
-        };
-        let time = if s.len() >= 16 && s.as_bytes().get(10) == Some(&b'T') {
-            s[11..16].to_string()
-        } else {
-            String::new()
-        };
-        (date, time)
-    } else {
-        (s.to_string(), String::new())
-    };
-    if time.is_empty() {
-        date
-    } else {
-        format!("{date} {time}")
-    }
-}
-
 async fn side_widget(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let prefs = state.prefs.lock().await.clone();
     let display_limit = prefs.side_widget_events.max(1) as usize;
@@ -161,47 +119,30 @@ async fn side_widget(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let (events, calendars) = {
         let cache = state.cache.lock().await;
         let cal_rows = cache.load_calendars().unwrap_or_default();
-        let events = cache
-            .load_upcoming_events(fetch_limit)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(_id, _summary, _start, _end, cal, _location, _desc)| {
-                !prefs.is_calendar_hidden(cal)
-            })
-            .map(|(id, summary, start, end, cal, location, description)| {
-                let maps_url = crate::routes::calendar::build_maps_url(
-                    &prefs.maps_provider,
-                    &prefs.home_address,
-                    &location,
-                );
-                let account = crate::prefs::Prefs::cal_account_from_id(&cal).to_string();
-                // Nom d’apparence du compte (pas « Lea — Leaaa »)
-                let calendar_name = prefs.cal_account_label(&account);
-                let color = prefs.calendar_color(&cal);
-                let ev_json = crate::routes::calendar::upcoming_event_ev_json(
-                    &id,
-                    &cal,
-                    &summary,
-                    &start,
-                    &end,
-                    &location,
-                    &description,
-                    &color,
-                );
-                SideEventRow {
-                    id,
-                    summary,
-                    when: format_event_when(&start),
-                    location,
-                    maps_url,
-                    account,
-                    calendar_id: cal,
-                    calendar_name,
-                    color,
-                    ev_json,
-                }
-            })
-            .collect::<Vec<_>>();
+        let events = crate::routes::calendar::load_upcoming_event_rows(
+            &cache,
+            &prefs,
+            fetch_limit,
+        )
+        .into_iter()
+        .map(|e| {
+            let account = crate::prefs::Prefs::cal_account_from_id(&e.calendar_id).to_string();
+            // Nom d’apparence du compte (pas « Lea — Leaaa »)
+            let calendar_name = prefs.cal_account_label(&account);
+            SideEventRow {
+                id: e.id,
+                summary: e.summary,
+                when: e.when,
+                location: e.location,
+                maps_url: e.maps_url,
+                account,
+                calendar_id: e.calendar_id,
+                calendar_name,
+                color: e.color,
+                ev_json: e.ev_json,
+            }
+        })
+        .collect::<Vec<_>>();
         // Chips : un par compte (label d’apparence), pas un par agenda Google
         let calendars: Vec<SideCalOpt> = {
             let prefs_c = prefs.clone();

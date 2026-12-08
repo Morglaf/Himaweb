@@ -1058,60 +1058,6 @@ fn with_ev_json(mut e: EventRow) -> EventRow {
     e
 }
 
-/// JSON `data-ev` minimal pour le widget latéral (même contrat que openEditJson).
-pub(crate) fn upcoming_event_ev_json(
-    id: &str,
-    calendar_id: &str,
-    summary: &str,
-    start_raw: &str,
-    end_raw: &str,
-    location: &str,
-    description: &str,
-    color: &str,
-) -> String {
-    let date_iso = iso_date(start_raw);
-    let end_iso = {
-        let e = iso_date(end_raw);
-        if e.is_empty() {
-            date_iso.clone()
-        } else {
-            e
-        }
-    };
-    let start_time = iso_time(start_raw);
-    let end_time = {
-        let t = iso_time(end_raw);
-        if t.is_empty() {
-            if start_time.is_empty() {
-                "11:00".into()
-            } else {
-                start_time.clone()
-            }
-        } else {
-            t
-        }
-    };
-    let start_time = if start_time.is_empty() {
-        "10:00".into()
-    } else {
-        start_time
-    };
-    serde_json::json!({
-        "id": id,
-        "calendar": calendar_id,
-        "summary": summary,
-        "date": date_iso,
-        "endDate": end_iso,
-        "startTime": start_time,
-        "endTime": end_time,
-        "description": description,
-        "location": location,
-        "rrule": "none",
-        "color": color,
-    })
-    .to_string()
-}
-
 fn row_recurrence(e: &EventRow) -> crate::cli::tcal::RecurrenceUi {
     crate::cli::tcal::RecurrenceUi {
         mode: e.rrule.clone(),
@@ -1180,6 +1126,15 @@ fn expand_events_in_month(events: Vec<EventRow>, year: i32, month: u32) -> Vec<E
         return events;
     };
     let to = NaiveDate::from_ymd_opt(year, month, days_in_month(year, month)).unwrap_or(from);
+    expand_events_in_range(events, from, to)
+}
+
+/// Déplie les RRULE sur `[from, to]` (dates inclusives).
+fn expand_events_in_range(
+    events: Vec<EventRow>,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Vec<EventRow> {
     let mut out = Vec::with_capacity(events.len());
     for e in events {
         let rec = row_recurrence(&e);
@@ -1233,6 +1188,75 @@ fn expand_events_in_month(events: Vec<EventRow>, year: i32, month: u32) -> Vec<E
         }
     }
     out
+}
+
+/// Fin effective d’un événement (pour masquer les RDV déjà terminés).
+fn event_end_naive(e: &EventRow) -> Option<chrono::NaiveDateTime> {
+    let end_date = if e.end_iso.is_empty() {
+        e.date_iso.as_str()
+    } else {
+        e.end_iso.as_str()
+    };
+    let end_d = NaiveDate::parse_from_str(end_date, "%Y-%m-%d").ok()?;
+    if e.start_time.is_empty() && e.end_time.is_empty() {
+        // Journée entière : visible jusqu’à la fin du jour de fin.
+        return end_d.and_hms_opt(23, 59, 59);
+    }
+    if !e.end_time.is_empty() {
+        let parts: Vec<_> = e.end_time.split(':').collect();
+        let h = parts.first()?.parse::<u32>().ok()?;
+        let m = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        return end_d.and_hms_opt(h, m, 0);
+    }
+    // Daté avec heure de début mais sans fin : +1 h (comme row_duration).
+    let start_d = NaiveDate::parse_from_str(&e.date_iso, "%Y-%m-%d").ok()?;
+    let parts: Vec<_> = e.start_time.split(':').collect();
+    let h = parts.first()?.parse::<u32>().ok()?;
+    let m = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    start_d
+        .and_hms_opt(h, m, 0)?
+        .checked_add_signed(Duration::hours(1))
+}
+
+/// Prochains RDV pour le widget / `upcoming.json` (RRULE dépliées sur ~1 an).
+pub(crate) fn load_upcoming_event_rows(
+    cache: &crate::cache::Cache,
+    prefs: &crate::prefs::Prefs,
+    limit: usize,
+) -> Vec<EventRow> {
+    let now = Local::now().naive_local();
+    let today = now.date();
+    let horizon = today + Duration::days(366);
+    // Assez de ponctuels pour remplir la liste après filtre agendas masqués.
+    let source_cap = limit.saturating_mul(4).clamp(40, 200);
+    let sources = cache
+        .load_upcoming_event_sources(source_cap)
+        .unwrap_or_default();
+    // event_rows_from_cache_tuples attend (calendar_id, id, …)
+    let tuples: Vec<_> = sources
+        .into_iter()
+        .map(|(id, summary, start, end, cal, loc, desc, rrule)| {
+            (cal, id, summary, start, end, desc, loc, rrule)
+        })
+        .collect();
+    let rows: Vec<EventRow> = event_rows_from_cache_tuples(prefs, tuples)
+        .into_iter()
+        .filter(|e| !prefs.is_calendar_hidden(&e.calendar_id))
+        .collect();
+    let mut expanded = expand_events_in_range(rows, today, horizon);
+    // Masquer dès que l’heure de fin est passée (pas seulement la date de début).
+    expanded.retain(|e| event_end_naive(e).map(|end| end > now).unwrap_or(false));
+    expanded.sort_by(|a, b| {
+        a.date_iso
+            .cmp(&b.date_iso)
+            .then_with(|| a.start_time.cmp(&b.start_time))
+            .then_with(|| a.summary.cmp(&b.summary))
+    });
+    expanded.truncate(limit);
+    expanded
+        .into_iter()
+        .map(|e| with_maps(e, &prefs.maps_provider, &prefs.home_address))
+        .collect()
 }
 
 fn parse_form_rrule_extras(
@@ -1573,7 +1597,24 @@ fn format_event_when(raw: &str) -> String {
         return format!("{day}/{month}/{year} {hh}:{mm}");
     }
     if d.len() >= 10 && d.as_bytes().get(4) == Some(&b'-') {
-        return d.chars().take(16).collect();
+        let parts: Vec<_> = d[..10].split('-').collect();
+        let date = if parts.len() == 3 {
+            format!("{}/{}/{}", parts[2], parts[1], parts[0])
+        } else {
+            d[..10].to_string()
+        };
+        let time = if d.len() >= 16
+            && (d.as_bytes().get(10) == Some(&b'T') || d.as_bytes().get(10) == Some(&b' '))
+        {
+            d[11..16].to_string()
+        } else {
+            String::new()
+        };
+        return if time.is_empty() {
+            date
+        } else {
+            format!("{date} {time}")
+        };
     }
     d.to_string()
 }
@@ -1989,25 +2030,16 @@ async fn mail_link_json(
 async fn upcoming_json(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let prefs = state.prefs.lock().await.clone();
     let cache = state.cache.lock().await;
-    let events: Vec<_> = cache
-        .load_upcoming_events(40)
-        .unwrap_or_default()
+    let events: Vec<_> = load_upcoming_event_rows(&cache, &prefs, 25)
         .into_iter()
-        .filter(|(_, _, _, _, cal, _, _)| !prefs.is_calendar_hidden(cal))
-        .take(25)
-        .map(|(id, summary, start, end, cal, location, description)| {
-            let color = prefs.calendar_color(&cal);
-            let when = format_event_when(&start);
-            let ev = upcoming_event_ev_json(
-                &id, &cal, &summary, &start, &end, &location, &description, &color,
-            );
+        .map(|e| {
             json!({
-                "id": id,
-                "calendarId": cal,
-                "summary": summary,
-                "when": when,
-                "location": location,
-                "ev": serde_json::from_str::<serde_json::Value>(&ev).unwrap_or(json!({})),
+                "id": e.id,
+                "calendarId": e.calendar_id,
+                "summary": e.summary,
+                "when": e.when,
+                "location": e.location,
+                "ev": serde_json::from_str::<serde_json::Value>(&e.ev_json).unwrap_or(json!({})),
             })
         })
         .collect();

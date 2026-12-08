@@ -1174,45 +1174,87 @@ impl Cache {
             .is_ok()
     }
 
-    /// Prochains événements (start_raw >= aujourd'hui, limite N).
-    /// Tuple: (id, summary, start_raw, end_raw, calendar_id, location, description)
-    pub fn load_upcoming_events(
+    /// Sources pour « prochains RDV » : événements à venir **+** masters récurrents
+    /// (DTSTART passé, RRULE non vide) pour expansion côté calendrier.
+    /// Tuple: (id, summary, start_raw, end_raw, calendar_id, location, description, rrule)
+    pub fn load_upcoming_event_sources(
         &self,
-        limit: usize,
-    ) -> Result<Vec<(String, String, String, String, String, String, String)>, CacheError> {
+        non_recurring_limit: usize,
+    ) -> Result<Vec<(String, String, String, String, String, String, String, String)>, CacheError>
+    {
         let now = chrono::Local::now().format("%Y-%m-%d").to_string();
         let now_compact = chrono::Local::now().format("%Y%m%d").to_string();
-        // Pas de LIMIT avant filtre : sinon les vieux événements (anniversaires…)
-        // saturent la fenêtre et masquent le mois suivant.
-        let mut stmt = self.conn.prepare(
-            "SELECT id, summary, start_raw, end_raw, calendar_id, location, description
-             FROM cal_events
-             ORDER BY start_raw ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3).unwrap_or_default(),
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5).unwrap_or_default(),
-                r.get::<_, String>(6).unwrap_or_default(),
-            ))
-        })?;
         let mut out = Vec::new();
-        for row in rows.flatten() {
-            let start = &row.2;
-            let ok = if start.len() >= 10 && start.as_bytes().get(4) == Some(&b'-') {
-                start[..10] >= *now.as_str()
-            } else if start.len() >= 8 && start.chars().take(8).all(|c| c.is_ascii_digit()) {
-                start[..8] >= *now_compact.as_str()
-            } else {
-                false
-            };
-            if ok {
+        let mut seen = std::collections::HashSet::<(String, String)>::new();
+
+        // Masters récurrents (même si DTSTART est dans le passé).
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, summary, start_raw, end_raw, calendar_id, location, description,
+                        COALESCE(rrule, '')
+                 FROM cal_events
+                 WHERE TRIM(COALESCE(rrule, '')) != ''
+                   AND TRIM(COALESCE(rrule, '')) != 'none'",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3).unwrap_or_default(),
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5).unwrap_or_default(),
+                    r.get::<_, String>(6).unwrap_or_default(),
+                    r.get::<_, String>(7).unwrap_or_default(),
+                ))
+            })?;
+            for row in rows.flatten() {
+                if seen.insert((row.4.clone(), row.0.clone())) {
+                    out.push(row);
+                }
+            }
+        }
+
+        // Événements dont le DTSTART est >= aujourd'hui (ponctuels + masters futurs).
+        // Pas de LIMIT SQL : les vieux événements satureraient sinon la fenêtre.
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, summary, start_raw, end_raw, calendar_id, location, description,
+                        COALESCE(rrule, '')
+                 FROM cal_events
+                 ORDER BY start_raw ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3).unwrap_or_default(),
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5).unwrap_or_default(),
+                    r.get::<_, String>(6).unwrap_or_default(),
+                    r.get::<_, String>(7).unwrap_or_default(),
+                ))
+            })?;
+            let mut future_n = 0usize;
+            for row in rows.flatten() {
+                let start = &row.2;
+                let ok = if start.len() >= 10 && start.as_bytes().get(4) == Some(&b'-') {
+                    start[..10] >= *now.as_str()
+                } else if start.len() >= 8 && start.chars().take(8).all(|c| c.is_ascii_digit()) {
+                    start[..8] >= *now_compact.as_str()
+                } else {
+                    false
+                };
+                if !ok {
+                    continue;
+                }
+                if !seen.insert((row.4.clone(), row.0.clone())) {
+                    continue;
+                }
                 out.push(row);
-                if out.len() >= limit {
+                future_n += 1;
+                if future_n >= non_recurring_limit {
                     break;
                 }
             }
